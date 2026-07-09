@@ -1,2 +1,2 @@
-# Example
-An example greeter plugin
+# PBScape
+Upload RuneLite personal bests to PBScape.
