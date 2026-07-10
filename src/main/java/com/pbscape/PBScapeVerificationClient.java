@@ -28,7 +28,7 @@ final class PBScapeVerificationClient
 		this.verificationUrl = verificationUrl;
 	}
 
-	SubmitStatus verify(String verificationCode, String rsn, ResultHandler handler)
+	SubmitStatus verify(String verificationCode, String rsn, String accountHash, ResultHandler handler)
 	{
 		String trimmedCode = verificationCode == null ? "" : verificationCode.trim();
 		if (trimmedCode.isEmpty())
@@ -40,7 +40,7 @@ final class PBScapeVerificationClient
 			return SubmitStatus.IN_PROGRESS;
 		}
 
-		VerificationRequest payload = new VerificationRequest(rsn, trimmedCode);
+		VerificationRequest payload = new VerificationRequest(rsn, accountHash, trimmedCode);
 		Request request = new Request.Builder()
 			.url(verificationUrl)
 			.header("User-Agent", PBScapeApiConfig.USER_AGENT)
@@ -110,11 +110,13 @@ final class PBScapeVerificationClient
 	private static final class VerificationRequest
 	{
 		private final String rsn;
+		private final String accountHash;
 		private final String verificationCode;
 
-		private VerificationRequest(String rsn, String verificationCode)
+		private VerificationRequest(String rsn, String accountHash, String verificationCode)
 		{
 			this.rsn = rsn;
+			this.accountHash = accountHash;
 			this.verificationCode = verificationCode;
 		}
 	}

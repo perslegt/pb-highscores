@@ -47,9 +47,9 @@ public class PBScapeVerificationClientTest
 	{
 		ResultCollector collector = new ResultCollector();
 		assertEquals(PBScapeVerificationClient.SubmitStatus.MISSING_CODE,
-			client.verify("", "Rav e", collector));
+			client.verify("", "Rav e", "734829104829104829", collector));
 		assertEquals(PBScapeVerificationClient.SubmitStatus.MISSING_CODE,
-			client.verify("   ", "Rav e", collector));
+			client.verify("   ", "Rav e", "734829104829104829", collector));
 		assertEquals(0, server.getRequestCount());
 	}
 
@@ -70,7 +70,7 @@ public class PBScapeVerificationClientTest
 		server.enqueue(success());
 		ResultCollector collector = new ResultCollector();
 		assertEquals(PBScapeVerificationClient.SubmitStatus.SUBMITTED,
-			client.verify("  PB-7F3K-92QD  ", "Rav e", collector));
+			client.verify("  PB-7F3K-92QD  ", "Rav e", "18446744073709551614", collector));
 
 		RecordedRequest request = server.takeRequest(2, TimeUnit.SECONDS);
 		assertEquals("POST", request.getMethod());
@@ -80,8 +80,9 @@ public class PBScapeVerificationClientTest
 		assertFalse(request.getRequestUrl().toString().contains("PB-7F3K-92QD"));
 
 		JsonObject json = new JsonParser().parse(request.getBody().readUtf8()).getAsJsonObject();
-		assertEquals(2, json.entrySet().size());
+		assertEquals(3, json.entrySet().size());
 		assertEquals("Rav e", json.get("rsn").getAsString());
+		assertEquals("18446744073709551614", json.get("accountHash").getAsString());
 		assertEquals("PB-7F3K-92QD", json.get("verificationCode").getAsString());
 		assertFalse(json.has("userId"));
 		assertFalse(json.has("gameAccountId"));
@@ -91,14 +92,23 @@ public class PBScapeVerificationClientTest
 	}
 
 	@Test
+	public void convertsAccountHashToExactUnsignedDecimalString()
+	{
+		assertEquals("734829104829104829", PBScapePlugin.toAccountHash(734829104829104829L));
+		assertEquals("9223372036854775808", PBScapePlugin.toAccountHash(Long.MIN_VALUE));
+		assertNull(PBScapePlugin.toAccountHash(-1L));
+		assertNull(PBScapePlugin.toAccountHash(0L));
+	}
+
+	@Test
 	public void repeatedClickWhileRequestIsActiveDoesNotSendDuplicate() throws Exception
 	{
 		server.enqueue(success().setBodyDelay(1, TimeUnit.SECONDS));
 		ResultCollector collector = new ResultCollector();
 		assertEquals(PBScapeVerificationClient.SubmitStatus.SUBMITTED,
-			client.verify("PB-7F3K-92QD", "Rav e", collector));
+			client.verify("PB-7F3K-92QD", "Rav e", "734829104829104829", collector));
 		assertEquals(PBScapeVerificationClient.SubmitStatus.IN_PROGRESS,
-			client.verify("PB-7F3K-92QD", "Rav e", collector));
+			client.verify("PB-7F3K-92QD", "Rav e", "734829104829104829", collector));
 		collector.take();
 		assertEquals(1, server.getRequestCount());
 	}
@@ -110,10 +120,10 @@ public class PBScapeVerificationClientTest
 			.setBody("{\"success\":false,\"error\":\"RSN_VERIFICATION_MISMATCH\"}"));
 		server.enqueue(success());
 		ResultCollector collector = new ResultCollector();
-		client.verify("PB-7F3K-92QD", "Rav e", collector);
+		client.verify("PB-7F3K-92QD", "Rav e", "734829104829104829", collector);
 		assertEquals(403, collector.take().statusCode);
 		assertEquals(PBScapeVerificationClient.SubmitStatus.SUBMITTED,
-			client.verify("PB-7F3K-92QD", "Rav e", collector));
+			client.verify("PB-7F3K-92QD", "Rav e", "734829104829104829", collector));
 		assertEquals(200, collector.take().statusCode);
 	}
 
@@ -125,10 +135,10 @@ public class PBScapeVerificationClientTest
 		server = null;
 		client = new PBScapeVerificationClient(new OkHttpClient(), new Gson(), url);
 		ResultCollector collector = new ResultCollector();
-		client.verify("PB-7F3K-92QD", "Rav e", collector);
+		client.verify("PB-7F3K-92QD", "Rav e", "734829104829104829", collector);
 		assertTrue(collector.take().networkFailure);
 		assertEquals(PBScapeVerificationClient.SubmitStatus.SUBMITTED,
-			client.verify("PB-7F3K-92QD", "Rav e", collector));
+			client.verify("PB-7F3K-92QD", "Rav e", "734829104829104829", collector));
 	}
 
 	@Test
@@ -142,6 +152,11 @@ public class PBScapeVerificationClientTest
 		assertMessage("RSN_ALREADY_LINKED", "already linked");
 		assertMessage("GAME_ACCOUNT_LIMIT_REACHED", "maximum number");
 		assertMessage("INVALID_RSN", "invalid RuneScape account name");
+		assertMessage("ACCOUNT_HASH_REQUIRED", "could not determine");
+		assertMessage("INVALID_ACCOUNT_HASH", "could not determine");
+		assertMessage("ACCOUNT_HASH_MISMATCH", "does not match");
+		assertMessage("ACCOUNT_HASH_ALREADY_LINKED", "linked elsewhere");
+		assertMessage("ACCOUNT_REVERIFICATION_REQUIRED", "verified again");
 		assertTrue(PBScapePlugin.verificationResponseMessage(429, null).contains("Too many"));
 		assertTrue(PBScapePlugin.verificationResponseMessage(503, null).contains("Check your connection"));
 		assertTrue(PBScapePlugin.verificationResponseMessage(200, null).contains("Check your connection"));

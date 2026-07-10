@@ -16,6 +16,7 @@ final class BossMapping
 		add(bosses, "Phosani's Nightmare", "phosanis_nightmare");
 		add(bosses, "Yama", "yama");
 		add(bosses, "Zulrah", "zulrah");
+		add(bosses, "Brutus", "brutus");
 		BOSSES = Collections.unmodifiableMap(bosses);
 	}
 

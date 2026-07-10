@@ -13,6 +13,8 @@ import net.runelite.client.callback.ClientThread;
 import net.runelite.client.chat.ChatCommandManager;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.config.RuneScapeProfile;
+import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import okhttp3.OkHttpClient;
@@ -91,6 +93,46 @@ public class PBScapePlugin extends Plugin
 		return configManager.getConfig(PBScapeConfig.class);
 	}
 
+	@Subscribe
+	public void onConfigChanged(ConfigChanged event)
+	{
+		if (!PERSONAL_BEST_CONFIG_GROUP.equals(event.getGroup()) || event.getNewValue() == null)
+		{
+			return;
+		}
+
+		String activeProfileKey = getUploadProfileKey();
+		if (activeProfileKey == null || event.getProfile() == null || !activeProfileKey.equals(event.getProfile()))
+		{
+			log.debug("Ignoring a personal-best change outside the active RuneScape profile.");
+			return;
+		}
+
+		Long durationMs = parsePersonalBestDuration(event.getNewValue());
+		if (durationMs == null)
+		{
+			log.debug("Ignoring a personal-best change without a valid positive duration.");
+			return;
+		}
+
+		BossMapping.Boss boss = BossMapping.fromPersonalBestKey(event.getKey());
+		if (boss == null)
+		{
+			log.debug("Ignoring a personal-best change that is not enabled for PBScape uploads.");
+			return;
+		}
+
+		ActiveAccount account = getActiveAccount();
+		if (account == null)
+		{
+			log.debug("Ignoring a personal-best change because the active RuneScape account identity is unavailable.");
+			addGameMessage("RuneLite could not determine the active account. Log in and try again.");
+			return;
+		}
+
+		submitPersonalBest(account, new PersonalBestUpload(boss, durationMs));
+	}
+
 	private void verifyAccount(String verificationCode)
 	{
 		if (verificationCode == null)
@@ -99,15 +141,15 @@ public class PBScapePlugin extends Plugin
 			return;
 		}
 
-		String playerName = getPlayerName();
-		if (playerName == null)
+		ActiveAccount account = getActiveAccount();
+		if (account == null)
 		{
-			addGameMessage("Log in to the RuneScape account you want to verify.");
+			addGameMessage("RuneLite could not determine the active account. Log in and try again.");
 			return;
 		}
 
 		PBScapeVerificationClient.SubmitStatus status = verificationClient.verify(
-			verificationCode, playerName, new VerificationResultHandler(playerName));
+			verificationCode, account.rsn, account.accountHash, new VerificationResultHandler(account.rsn));
 		if (status == PBScapeVerificationClient.SubmitStatus.MISSING_CODE)
 		{
 			addGameMessage("Enter the verification code from the PBScape website.");
@@ -139,50 +181,79 @@ public class PBScapePlugin extends Plugin
 
 	private void uploadPersonalBests()
 	{
-		String playerName = getPlayerName();
-		if (playerName == null)
+		ActiveAccount account = getActiveAccount();
+		if (account == null)
 		{
-			addGameMessage("Log in before uploading PBs.");
+			addGameMessage("RuneLite could not determine the active account. Log in and try again.");
 			return;
 		}
 
 		List<PersonalBestUpload> personalBests = collectPersonalBests();
-		if (personalBests.isEmpty())
-		{
-			addGameMessage("No PBs found to upload.");
-			return;
-		}
-
-		int submitted = 0;
+		List<PBScapeSubmissionClient.PersonalBest> connectPersonalBests = new ArrayList<>();
 		for (PersonalBestUpload personalBest : personalBests)
 		{
-			PBScapeSubmissionClient.SubmitStatus status = submissionClient.submit(
-				config.apiKey(),
-				playerName,
-				personalBest.boss,
-				personalBest.durationMs,
-				new SubmissionResultHandler(personalBest.boss)
-			);
-			if (status == PBScapeSubmissionClient.SubmitStatus.MISSING_KEY)
-			{
-				addGameMessage("Add your API key in the plugin settings before uploading PBs.");
-				return;
-			}
-			if (status == PBScapeSubmissionClient.SubmitStatus.MALFORMED_KEY)
-			{
-				addGameMessage("The configured API key is not a PBScape API key.");
-				return;
-			}
-			if (status == PBScapeSubmissionClient.SubmitStatus.SUBMITTED)
-			{
-				submitted++;
-				log.debug("Submitting PB to PBScape for boss {}.", personalBest.boss.slug);
-			}
+			connectPersonalBests.add(new PBScapeSubmissionClient.PersonalBest(
+				personalBest.boss.slug, personalBest.durationMs));
 		}
-
-		if (submitted == 0)
+		PBScapeSubmissionClient.SubmitStatus status = submissionClient.connect(
+			config.apiKey(), account.rsn, account.accountHash, connectPersonalBests, new ConnectResultHandler());
+		if (status == PBScapeSubmissionClient.SubmitStatus.MISSING_KEY)
 		{
-			log.debug("No new PBScape submissions were queued; matching submissions were recently sent.");
+			addGameMessage("Add your PBScape secret in the plugin settings before connecting.");
+		}
+		else if (status == PBScapeSubmissionClient.SubmitStatus.MALFORMED_KEY)
+		{
+			addGameMessage("The configured PBScape secret is invalid.");
+		}
+		else if (status == PBScapeSubmissionClient.SubmitStatus.IN_PROGRESS)
+		{
+			addGameMessage("PBScape connection is already in progress.");
+		}
+		else
+		{
+			log.debug("Submitting PBScape connect request with {} personal bests.", connectPersonalBests.size());
+		}
+	}
+
+	private PBScapeSubmissionClient.SubmitStatus submitPersonalBest(ActiveAccount account, PersonalBestUpload personalBest)
+	{
+		PBScapeSubmissionClient.SubmitStatus status = submissionClient.submit(
+			config.apiKey(),
+			account.rsn,
+			account.accountHash,
+			personalBest.boss,
+			personalBest.durationMs,
+			new SubmissionResultHandler(personalBest.boss)
+		);
+		if (status == PBScapeSubmissionClient.SubmitStatus.SUBMITTED)
+		{
+			log.debug("Submitting PB to PBScape for boss {}.", personalBest.boss.slug);
+		}
+		else if (status == PBScapeSubmissionClient.SubmitStatus.MISSING_KEY)
+		{
+			addGameMessage("Add your PBScape secret in the plugin settings before uploading PBs.");
+		}
+		else if (status == PBScapeSubmissionClient.SubmitStatus.MALFORMED_KEY)
+		{
+			addGameMessage("The configured PBScape secret is invalid.");
+		}
+		return status;
+	}
+
+	static Long parsePersonalBestDuration(String value)
+	{
+		try
+		{
+			double seconds = Double.parseDouble(value);
+			if (!Double.isFinite(seconds) || seconds <= 0)
+			{
+				return null;
+			}
+			return Math.round(seconds * 1_000);
+		}
+		catch (NumberFormatException exception)
+		{
+			return null;
 		}
 	}
 
@@ -265,6 +336,27 @@ public class PBScapePlugin extends Plugin
 		return name.trim();
 	}
 
+	private ActiveAccount getActiveAccount()
+	{
+		String playerName = getPlayerName();
+		if (playerName == null)
+		{
+			return null;
+		}
+		long accountHash = client.getAccountHash();
+		String unsignedAccountHash = toAccountHash(accountHash);
+		if (unsignedAccountHash == null)
+		{
+			return null;
+		}
+		return new ActiveAccount(playerName, unsignedAccountHash);
+	}
+
+	static String toAccountHash(long accountHash)
+	{
+		return accountHash == -1L || accountHash == 0L ? null : Long.toUnsignedString(accountHash);
+	}
+
 	private void addGameMessage(String message)
 	{
 		client.addChatMessage(ChatMessageType.GAMEMESSAGE, "", "PBScape: " + message, null);
@@ -282,7 +374,6 @@ public class PBScapePlugin extends Plugin
 		@Override
 		public void onResponse(int statusCode, PBScapeSubmissionClient.ApiResponse response)
 		{
-			//log.debug("PBScape submission for boss {} completed with HTTP {}.", boss.slug, statusCode);
 			clientThread.invoke(() -> handleResponse(statusCode, response, boss));
 		}
 
@@ -320,6 +411,36 @@ public class PBScapePlugin extends Plugin
 		}
 	}
 
+	private final class ConnectResultHandler implements PBScapeSubmissionClient.ResultHandler
+	{
+		@Override
+		public void onResponse(int statusCode, PBScapeSubmissionClient.ApiResponse response)
+		{
+			String error = response == null ? null : response.error;
+			log.debug("PBScape connect request completed with HTTP {} and result {}.", statusCode,
+				error == null ? "none" : error);
+			clientThread.invoke(() ->
+			{
+				if (statusCode >= 200 && statusCode < 300)
+				{
+					addGameMessage("Connected. Your personal bests were sent to PBScape.");
+					return;
+				}
+				String identityMessage = accountIdentityErrorMessage(error);
+				addGameMessage(identityMessage == null
+					? "PBScape connection failed. Check your connection and try again."
+					: identityMessage);
+			});
+		}
+
+		@Override
+		public void onNetworkFailure()
+		{
+			log.debug("PBScape connect request failed due to network error.");
+			clientThread.invoke(() -> addGameMessage("PBScape connection failed. Check your connection and try again."));
+		}
+	}
+
 	private void handleVerificationResponse(int statusCode,
 		PBScapeVerificationClient.VerificationResponse response, String playerName)
 	{
@@ -342,6 +463,11 @@ public class PBScapePlugin extends Plugin
 			return "Too many verification attempts. Try again later.";
 		}
 		String error = response == null ? null : response.error;
+		String identityMessage = accountIdentityErrorMessage(error);
+		if (identityMessage != null)
+		{
+			return identityMessage;
+		}
 		if (error != null)
 		{
 			switch (error)
@@ -369,6 +495,30 @@ public class PBScapePlugin extends Plugin
 		return "Account verification failed. Check your connection and try again.";
 	}
 
+	private static String accountIdentityErrorMessage(String error)
+	{
+		if (error == null)
+		{
+			return null;
+		}
+		switch (error)
+		{
+			case "ACCOUNT_HASH_REQUIRED":
+			case "INVALID_ACCOUNT_HASH":
+				return "RuneLite could not determine the active account. Log in and try again.";
+			case "ACCOUNT_HASH_MISMATCH":
+				return "This RuneScape account does not match the configured PBScape secret.";
+			case "ACCOUNT_HASH_ALREADY_LINKED":
+				return "This RuneScape account is already linked elsewhere on PBScape.";
+			case "ACCOUNT_REVERIFICATION_REQUIRED":
+				return "This account must be verified again on the PBScape website.";
+			case "RSN_ALREADY_LINKED":
+				return "Your new RuneScape name is already linked to another PBScape account.";
+			default:
+				return null;
+		}
+	}
+
 	private void handleResponse(int statusCode, PBScapeSubmissionClient.ApiResponse response, BossMapping.Boss boss)
 	{
 		String message = responseMessage(statusCode, response, boss);
@@ -391,6 +541,12 @@ public class PBScapePlugin extends Plugin
 				return "New " + boss.displayName + " PB uploaded: " + formatDuration(response.durationMs);
 			}
 			return null;
+		}
+
+		String identityMessage = accountIdentityErrorMessage(response == null ? null : response.error);
+		if (identityMessage != null)
+		{
+			return boss.displayName + ": " + identityMessage;
 		}
 
 		String bossPrefix = boss.displayName + ": ";
@@ -455,6 +611,18 @@ public class PBScapePlugin extends Plugin
 		{
 			this.boss = boss;
 			this.durationMs = durationMs;
+		}
+	}
+
+	private static final class ActiveAccount
+	{
+		private final String rsn;
+		private final String accountHash;
+
+		private ActiveAccount(String rsn, String accountHash)
+		{
+			this.rsn = rsn;
+			this.accountHash = accountHash;
 		}
 	}
 }

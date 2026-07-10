@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import okhttp3.OkHttpClient;
@@ -48,9 +49,9 @@ public class PBScapeSubmissionClientTest
 	{
 		ResultCollector collector = new ResultCollector();
 		assertEquals(PBScapeSubmissionClient.SubmitStatus.MISSING_KEY,
-			client.submit("  ", "Per Slegt", zulrah, 65_230, collector));
+			client.submit("  ", "Per Slegt", "734829104829104829", zulrah, 65_230, collector));
 		assertEquals(PBScapeSubmissionClient.SubmitStatus.MALFORMED_KEY,
-			client.submit("not-a-key", "Per Slegt", zulrah, 65_230, collector));
+			client.submit("not-a-key", "Per Slegt", "734829104829104829", zulrah, 65_230, collector));
 		assertEquals(0, server.getRequestCount());
 	}
 
@@ -59,7 +60,7 @@ public class PBScapeSubmissionClientTest
 	{
 		server.enqueue(success("FIRST_PERSONAL_BEST", 65_230));
 		assertEquals(PBScapeSubmissionClient.SubmitStatus.SUBMITTED,
-			client.submit("  pb_live_secret-value  ", "Per Slegt", zulrah, 65_230, new ResultCollector()));
+			client.submit("  pb_live_secret-value  ", "Per Slegt", "18446744073709551614", zulrah, 65_230, new ResultCollector()));
 
 		RecordedRequest request = server.takeRequest(2, TimeUnit.SECONDS);
 		assertEquals("POST", request.getMethod());
@@ -68,9 +69,35 @@ public class PBScapeSubmissionClientTest
 		assertTrue(request.getHeader("Content-Type").startsWith("application/json"));
 		JsonObject json = new JsonParser().parse(request.getBody().readUtf8()).getAsJsonObject();
 		assertEquals("Per Slegt", json.get("rsn").getAsString());
+		assertEquals("18446744073709551614", json.get("accountHash").getAsString());
+		assertTrue(json.get("accountHash").isJsonPrimitive());
 		assertEquals("zulrah", json.get("bossSlug").getAsString());
 		assertEquals(65_230, json.get("durationMs").getAsLong());
 		assertFalse(json.toString().contains("pb_live_secret-value"));
+	}
+
+	@Test
+	public void connectSendsIdentityAndAllPersonalBestsInOneRequest() throws Exception
+	{
+		server.enqueue(success("CONNECTED", 0));
+		ResultCollector collector = new ResultCollector();
+		PBScapeSubmissionClient.PersonalBest personalBest =
+			new PBScapeSubmissionClient.PersonalBest("zulrah", 65_230);
+		assertEquals(PBScapeSubmissionClient.SubmitStatus.SUBMITTED,
+			client.connect("pb_live_test", "Per Slegt", "18446744073709551614",
+				Collections.singletonList(personalBest), collector));
+
+		RecordedRequest request = server.takeRequest(2, TimeUnit.SECONDS);
+		assertEquals("POST", request.getMethod());
+		assertEquals("Bearer pb_live_test", request.getHeader("Authorization"));
+		JsonObject json = new JsonParser().parse(request.getBody().readUtf8()).getAsJsonObject();
+		assertEquals("Per Slegt", json.get("rsn").getAsString());
+		assertEquals("18446744073709551614", json.get("accountHash").getAsString());
+		assertEquals("zulrah", json.getAsJsonArray("personalBests").get(0)
+			.getAsJsonObject().get("bossSlug").getAsString());
+		assertEquals(65_230, json.getAsJsonArray("personalBests").get(0)
+			.getAsJsonObject().get("durationMs").getAsLong());
+		collector.take();
 	}
 
 	@Test
@@ -90,7 +117,7 @@ public class PBScapeSubmissionClientTest
 			server.enqueue(new MockResponse().setResponseCode(statuses[i])
 				.setBody("{\"success\":false,\"error\":\"TEST\"}"));
 			ResultCollector collector = new ResultCollector();
-			client.submit("pb_live_test", "Per Slegt", zulrah, 70_000 + i, collector);
+			client.submit("pb_live_test", "Per Slegt", "734829104829104829", zulrah, 70_000 + i, collector);
 			assertEquals(statuses[i], collector.take().statusCode);
 		}
 		assertEquals(statuses.length, server.getRequestCount());
@@ -103,11 +130,11 @@ public class PBScapeSubmissionClientTest
 		server.enqueue(success("NOT_FASTER", 65_231));
 		ResultCollector collector = new ResultCollector();
 		assertEquals(PBScapeSubmissionClient.SubmitStatus.SUBMITTED,
-			client.submit("pb_live_test", "Per Slegt", zulrah, 65_230, collector));
+			client.submit("pb_live_test", "Per Slegt", "734829104829104829", zulrah, 65_230, collector));
 		assertEquals(PBScapeSubmissionClient.SubmitStatus.DUPLICATE,
-			client.submit("pb_live_test", "Per Slegt", zulrah, 65_230, collector));
+			client.submit("pb_live_test", "Per Slegt", "734829104829104829", zulrah, 65_230, collector));
 		assertEquals(PBScapeSubmissionClient.SubmitStatus.SUBMITTED,
-			client.submit("pb_live_test", "Per Slegt", zulrah, 65_231, collector));
+			client.submit("pb_live_test", "Per Slegt", "734829104829104829", zulrah, 65_231, collector));
 		collector.take();
 		collector.take();
 		assertEquals(2, server.getRequestCount());
@@ -121,7 +148,7 @@ public class PBScapeSubmissionClientTest
 		server = null;
 		client = new PBScapeSubmissionClient(new OkHttpClient(), new Gson(), url);
 		ResultCollector collector = new ResultCollector();
-		client.submit("pb_live_test", "Per Slegt", zulrah, 65_230, collector);
+		client.submit("pb_live_test", "Per Slegt", "734829104829104829", zulrah, 65_230, collector);
 		assertTrue(collector.take().networkFailure);
 	}
 
@@ -159,6 +186,16 @@ public class PBScapeSubmissionClientTest
 	}
 
 	@Test
+	public void parsesRuneLitePersonalBestValuesAsMilliseconds()
+	{
+		assertEquals(Long.valueOf(51_600), PBScapePlugin.parsePersonalBestDuration("51.6"));
+		assertEquals(Long.valueOf(65_230), PBScapePlugin.parsePersonalBestDuration("65.230"));
+		assertNull(PBScapePlugin.parsePersonalBestDuration("0"));
+		assertNull(PBScapePlugin.parsePersonalBestDuration("NaN"));
+		assertNull(PBScapePlugin.parsePersonalBestDuration("not-a-time"));
+	}
+
+	@Test
 	public void mapsUserFacingErrorMessages()
 	{
 		assertEquals("Zulrah: Your API key is invalid or revoked. Create a new key on the PBScape website.",
@@ -172,13 +209,17 @@ public class PBScapeSubmissionClientTest
 			PBScapePlugin.responseMessage(429, null, zulrah));
 		assertEquals("Zulrah: The server could not process this PB.",
 			PBScapePlugin.responseMessage(503, null, zulrah));
+		PBScapeSubmissionClient.ApiResponse hashMismatch = new PBScapeSubmissionClient.ApiResponse();
+		hashMismatch.error = "ACCOUNT_HASH_MISMATCH";
+		assertEquals("Zulrah: This RuneScape account does not match the configured PBScape secret.",
+			PBScapePlugin.responseMessage(403, hashMismatch, zulrah));
 	}
 
 	private void assertResult(String result, int offset, long durationMs) throws Exception
 	{
 		server.enqueue(success(result, durationMs));
 		ResultCollector collector = new ResultCollector();
-		client.submit("pb_live_test", "Per Slegt", zulrah, durationMs + offset, collector);
+		client.submit("pb_live_test", "Per Slegt", "734829104829104829", zulrah, durationMs + offset, collector);
 		Result event = collector.take();
 		assertEquals(200, event.statusCode);
 		assertEquals(result, event.response.result);

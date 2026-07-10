@@ -5,6 +5,8 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import okhttp3.Call;
 import okhttp3.Callback;
 import okhttp3.MediaType;
@@ -23,6 +25,7 @@ final class PBScapeSubmissionClient
 	private final Gson gson;
 	private final String submissionsUrl;
 	private final Map<String, Long> recentSubmissions = new HashMap<>();
+	private final AtomicBoolean connectInProgress = new AtomicBoolean();
 
 	PBScapeSubmissionClient(OkHttpClient httpClient, Gson gson, String submissionsUrl)
 	{
@@ -31,25 +34,48 @@ final class PBScapeSubmissionClient
 		this.submissionsUrl = submissionsUrl;
 	}
 
-	SubmitStatus submit(String apiKey, String rsn, BossMapping.Boss boss, long durationMs, ResultHandler handler)
+	SubmitStatus submit(String apiKey, String rsn, String accountHash, BossMapping.Boss boss, long durationMs, ResultHandler handler)
 	{
-		String trimmedKey = apiKey == null ? "" : apiKey.trim();
-		if (trimmedKey.isEmpty())
+		String trimmedKey = validKey(apiKey);
+		if (trimmedKey == null)
 		{
-			return SubmitStatus.MISSING_KEY;
-		}
-		if (!trimmedKey.startsWith("pb_live_"))
-		{
-			return SubmitStatus.MALFORMED_KEY;
+			return apiKey == null || apiKey.trim().isEmpty() ? SubmitStatus.MISSING_KEY : SubmitStatus.MALFORMED_KEY;
 		}
 
-		String fingerprint = rsn + '\n' + boss.slug + '\n' + durationMs;
+		String fingerprint = accountHash + '\n' + boss.slug + '\n' + durationMs;
 		if (!reserve(fingerprint, System.currentTimeMillis()))
 		{
 			return SubmitStatus.DUPLICATE;
 		}
 
-		Submission payload = new Submission(rsn, boss.slug, durationMs);
+		Submission payload = new Submission(rsn, accountHash, boss.slug, durationMs);
+		enqueue(trimmedKey, payload, handler, false);
+		return SubmitStatus.SUBMITTED;
+	}
+
+	SubmitStatus connect(String apiKey, String rsn, String accountHash, List<PersonalBest> personalBests, ResultHandler handler)
+	{
+		String trimmedKey = validKey(apiKey);
+		if (trimmedKey == null)
+		{
+			return apiKey == null || apiKey.trim().isEmpty() ? SubmitStatus.MISSING_KEY : SubmitStatus.MALFORMED_KEY;
+		}
+		if (!connectInProgress.compareAndSet(false, true))
+		{
+			return SubmitStatus.IN_PROGRESS;
+		}
+		enqueue(trimmedKey, new ConnectRequest(rsn, accountHash, personalBests), handler, true);
+		return SubmitStatus.SUBMITTED;
+	}
+
+	private String validKey(String apiKey)
+	{
+		String trimmedKey = apiKey == null ? "" : apiKey.trim();
+		return trimmedKey.startsWith("pb_live_") ? trimmedKey : null;
+	}
+
+	private void enqueue(String trimmedKey, Object payload, ResultHandler handler, boolean connectRequest)
+	{
 		Request request = new Request.Builder()
 			.url(submissionsUrl)
 			.header("Authorization", "Bearer " + trimmedKey)
@@ -62,6 +88,10 @@ final class PBScapeSubmissionClient
 			@Override
 			public void onFailure(Call call, IOException exception)
 			{
+				if (connectRequest)
+				{
+					connectInProgress.set(false);
+				}
 				handler.onNetworkFailure();
 			}
 
@@ -71,11 +101,14 @@ final class PBScapeSubmissionClient
 				try (Response ignored = response)
 				{
 					ApiResponse body = parse(response.body());
+					if (connectRequest)
+					{
+						connectInProgress.set(false);
+					}
 					handler.onResponse(response.code(), body);
 				}
 			}
 		});
-		return SubmitStatus.SUBMITTED;
 	}
 
 	private synchronized boolean reserve(String fingerprint, long now)
@@ -112,7 +145,7 @@ final class PBScapeSubmissionClient
 		}
 	}
 
-	enum SubmitStatus { SUBMITTED, MISSING_KEY, MALFORMED_KEY, DUPLICATE }
+	enum SubmitStatus { SUBMITTED, MISSING_KEY, MALFORMED_KEY, DUPLICATE, IN_PROGRESS }
 
 	interface ResultHandler
 	{
@@ -133,14 +166,42 @@ final class PBScapeSubmissionClient
 	private static final class Submission
 	{
 		private final String rsn;
+		private final String accountHash;
 		private final String bossSlug;
 		private final long durationMs;
 
-		private Submission(String rsn, String bossSlug, long durationMs)
+		private Submission(String rsn, String accountHash, String bossSlug, long durationMs)
 		{
 			this.rsn = rsn;
+			this.accountHash = accountHash;
 			this.bossSlug = bossSlug;
 			this.durationMs = durationMs;
+		}
+	}
+
+	static final class PersonalBest
+	{
+		private final String bossSlug;
+		private final long durationMs;
+
+		PersonalBest(String bossSlug, long durationMs)
+		{
+			this.bossSlug = bossSlug;
+			this.durationMs = durationMs;
+		}
+	}
+
+	private static final class ConnectRequest
+	{
+		private final String rsn;
+		private final String accountHash;
+		private final List<PersonalBest> personalBests;
+
+		private ConnectRequest(String rsn, String accountHash, List<PersonalBest> personalBests)
+		{
+			this.rsn = rsn;
+			this.accountHash = accountHash;
+			this.personalBests = personalBests;
 		}
 	}
 }
