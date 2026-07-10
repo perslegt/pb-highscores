@@ -9,12 +9,13 @@ public interface PBScapeConfig extends Config
 {
 	@ConfigItem(
 		position = 0,
-		keyName = "apiUrl",
-		name = "API URL",
-		description = "The PBScape upload API endpoint"
+		keyName = "apiKey",
+		name = "PBScape secret",
+		description = "Create an API key on your PBScape account page and paste it here.",
+		secret = true
 	)
-	default String apiUrl()
+	default String apiKey()
 	{
-		return "http://localhost:3000/api/pb";
+		return "";
 	}
 }

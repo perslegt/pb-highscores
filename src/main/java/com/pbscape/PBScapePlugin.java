@@ -2,36 +2,20 @@ package com.pbscape;
 
 import com.google.gson.Gson;
 import com.google.inject.Provides;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
-import net.runelite.api.FontID;
-import net.runelite.api.events.WidgetLoaded;
-import net.runelite.api.gameval.InterfaceID;
-import net.runelite.api.widgets.JavaScriptCallback;
-import net.runelite.api.widgets.Widget;
-import net.runelite.api.widgets.WidgetConfig;
-import net.runelite.api.widgets.WidgetPositionMode;
-import net.runelite.api.widgets.WidgetTextAlignment;
-import net.runelite.api.widgets.WidgetType;
+import net.runelite.api.GameState;
 import net.runelite.client.callback.ClientThread;
+import net.runelite.client.chat.ChatCommandManager;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.config.RuneScapeProfile;
-import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
-import okhttp3.Call;
-import okhttp3.Callback;
-import okhttp3.HttpUrl;
-import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-import okhttp3.Response;
 
 @Slf4j
 @PluginDescriptor(
@@ -40,16 +24,8 @@ import okhttp3.Response;
 public class PBScapePlugin extends Plugin
 {
 	private static final String PERSONAL_BEST_CONFIG_GROUP = "personalbest";
-	private static final String UPLOAD_PBS = "Upload PBs";
-	private static final String UPLOAD_PBS_BACKGROUND_WIDGET_NAME = "PBScape Upload PBs Background";
-	private static final String UPLOAD_PBS_LABEL_WIDGET_NAME = "PBScape Upload PBs Label";
-	private static final int UPLOAD_PBS_BUTTON_WIDTH = 96;
-	private static final int UPLOAD_PBS_BUTTON_HEIGHT = 20;
-	private static final int UPLOAD_PBS_BUTTON_X = 52;
-	private static final int UPLOAD_PBS_BUTTON_Y = 17;
-	private static final int UPLOAD_PBS_BUTTON_BACKGROUND = 0x33291f;
-	private static final int UPLOAD_PBS_BUTTON_TEXT = 0xff981f;
-	private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+	private static final String VERIFY_ACCOUNT_COMMAND = "!pbscape-verify";
+	private static final String CONNECT_COMMAND = "!pbscape-connect";
 
 	@Inject
 	private Client client;
@@ -69,25 +45,44 @@ public class PBScapePlugin extends Plugin
 	@Inject
 	private Gson gson;
 
+	@Inject
+	private ChatCommandManager chatCommandManager;
+
+	private PBScapeSubmissionClient submissionClient;
+	private PBScapeVerificationClient verificationClient;
+
 	@Override
 	protected void startUp() throws Exception
 	{
+		submissionClient = new PBScapeSubmissionClient(okHttpClient, gson, PBScapeApiConfig.SUBMISSIONS_URL);
+		verificationClient = new PBScapeVerificationClient(okHttpClient, gson, PBScapeApiConfig.ACCOUNT_VERIFICATION_URL);
+		chatCommandManager.registerCommand(
+			VERIFY_ACCOUNT_COMMAND,
+			(chatMessage, message) -> { },
+			(chatInput, message) ->
+			{
+				verifyAccount(verificationCodeFromCommand(message));
+				return true;
+			}
+		);
+		chatCommandManager.registerCommand(
+			CONNECT_COMMAND,
+			(chatMessage, message) -> { },
+			(chatInput, message) ->
+			{
+				uploadPersonalBests();
+				return true;
+			}
+		);
 		log.info("PBScape plugin started.");
 	}
 
 	@Override
 	protected void shutDown() throws Exception
 	{
+		chatCommandManager.unregisterCommand(VERIFY_ACCOUNT_COMMAND);
+		chatCommandManager.unregisterCommand(CONNECT_COMMAND);
 		log.debug("PBScape stopped.");
-	}
-
-	@Subscribe
-	public void onWidgetLoaded(WidgetLoaded widgetLoaded)
-	{
-		if (widgetLoaded.getGroupId() == InterfaceID.CA_OVERVIEW)
-		{
-			addUploadPersonalBestsButton();
-		}
 	}
 
 	@Provides
@@ -96,67 +91,54 @@ public class PBScapePlugin extends Plugin
 		return configManager.getConfig(PBScapeConfig.class);
 	}
 
-	private void addUploadPersonalBestsButton()
+	private void verifyAccount(String verificationCode)
 	{
-		Widget frame = client.getWidget(InterfaceID.CaOverview.FRAME);
-		if (frame == null)
+		if (verificationCode == null)
 		{
-			log.debug("Combat Achievements overview frame was not available for PBScape button.");
+			addGameMessage("Enter a verification code using " + VERIFY_ACCOUNT_COMMAND + " PB-XXXX-XXXX.");
 			return;
 		}
 
-		for (Widget child : frame.getDynamicChildren())
+		String playerName = getPlayerName();
+		if (playerName == null)
 		{
-			if (UPLOAD_PBS_BACKGROUND_WIDGET_NAME.equals(child.getName()) || UPLOAD_PBS_LABEL_WIDGET_NAME.equals(child.getName()))
-			{
-				child.setHidden(true);
-			}
+			addGameMessage("Log in to the RuneScape account you want to verify.");
+			return;
 		}
 
-		Widget background = frame.createChild(-1, WidgetType.RECTANGLE);
-		background.setName(UPLOAD_PBS_BACKGROUND_WIDGET_NAME);
-		configureUploadButtonWidget(background);
-		background.setFilled(true);
-		background.setTextColor(UPLOAD_PBS_BUTTON_BACKGROUND);
-		background.setOpacity(40);
-		background.revalidate();
-
-		Widget label = frame.createChild(-1, WidgetType.TEXT);
-		label.setName(UPLOAD_PBS_LABEL_WIDGET_NAME);
-		configureUploadButtonWidget(label);
-		label.setText(UPLOAD_PBS);
-		label.setFontId(FontID.PLAIN_11);
-		label.setTextColor(UPLOAD_PBS_BUTTON_TEXT);
-		label.setTextShadowed(true);
-		label.setXTextAlignment(WidgetTextAlignment.CENTER);
-		label.setYTextAlignment(WidgetTextAlignment.CENTER);
-		label.revalidate();
+		PBScapeVerificationClient.SubmitStatus status = verificationClient.verify(
+			verificationCode, playerName, new VerificationResultHandler(playerName));
+		if (status == PBScapeVerificationClient.SubmitStatus.MISSING_CODE)
+		{
+			addGameMessage("Enter the verification code from the PBScape website.");
+		}
+		else if (status == PBScapeVerificationClient.SubmitStatus.IN_PROGRESS)
+		{
+			addGameMessage("Account verification is already in progress.");
+		}
+		else
+		{
+			log.debug("Submitting PBScape account verification request.");
+		}
 	}
 
-	private void configureUploadButtonWidget(Widget widget)
+	static String verificationCodeFromCommand(String message)
 	{
-		widget.setOriginalX(UPLOAD_PBS_BUTTON_X);
-		widget.setOriginalY(UPLOAD_PBS_BUTTON_Y);
-		widget.setOriginalWidth(UPLOAD_PBS_BUTTON_WIDTH);
-		widget.setOriginalHeight(UPLOAD_PBS_BUTTON_HEIGHT);
-		widget.setXPositionMode(WidgetPositionMode.ABSOLUTE_LEFT);
-		widget.setYPositionMode(WidgetPositionMode.ABSOLUTE_TOP);
-		widget.setNoClickThrough(true);
-		widget.setHasListener(true);
-		widget.setClickMask(WidgetConfig.USE_WIDGET);
-		widget.setAction(1, UPLOAD_PBS);
-		widget.setOnOpListener((JavaScriptCallback) ev -> uploadPersonalBests());
+		if (message == null)
+		{
+			return null;
+		}
+		int separator = message.indexOf(' ');
+		if (separator < 0)
+		{
+			return null;
+		}
+		String code = message.substring(separator + 1).trim();
+		return code.isEmpty() ? null : code;
 	}
 
 	private void uploadPersonalBests()
 	{
-		HttpUrl url = HttpUrl.parse(config.apiUrl().trim());
-		if (url == null)
-		{
-			addGameMessage("PB upload API URL is invalid.");
-			return;
-		}
-
 		String playerName = getPlayerName();
 		if (playerName == null)
 		{
@@ -171,38 +153,37 @@ public class PBScapePlugin extends Plugin
 			return;
 		}
 
-		BulkPersonalBestUpload upload = new BulkPersonalBestUpload(playerName, personalBests);
-		Request request = new Request.Builder()
-			.url(url)
-			.put(RequestBody.create(JSON, gson.toJson(upload)))
-			.build();
-
-		okHttpClient.newCall(request).enqueue(new Callback()
+		int submitted = 0;
+		for (PersonalBestUpload personalBest : personalBests)
 		{
-			@Override
-			public void onFailure(Call call, IOException e)
+			PBScapeSubmissionClient.SubmitStatus status = submissionClient.submit(
+				config.apiKey(),
+				playerName,
+				personalBest.boss,
+				personalBest.durationMs,
+				new SubmissionResultHandler(personalBest.boss)
+			);
+			if (status == PBScapeSubmissionClient.SubmitStatus.MISSING_KEY)
 			{
-				log.debug("Unable to upload PBs.", e);
-				clientThread.invoke(() -> addGameMessage("PB upload failed: " + e.getMessage()));
+				addGameMessage("Add your API key in the plugin settings before uploading PBs.");
+				return;
 			}
-
-			@Override
-			public void onResponse(Call call, Response response)
+			if (status == PBScapeSubmissionClient.SubmitStatus.MALFORMED_KEY)
 			{
-				try (Response ignored = response)
-				{
-					if (!response.isSuccessful())
-					{
-						log.debug("PB upload failed with HTTP status {}.", response.code());
-						clientThread.invoke(() -> addGameMessage("PB upload failed: HTTP " + response.code()));
-						return;
-					}
-
-					log.debug("Uploaded {} PBs for {}.", personalBests.size(), playerName);
-					clientThread.invoke(() -> addGameMessage("Uploaded " + personalBests.size() + " PBs."));
-				}
+				addGameMessage("The configured API key is not a PBScape API key.");
+				return;
 			}
-		});
+			if (status == PBScapeSubmissionClient.SubmitStatus.SUBMITTED)
+			{
+				submitted++;
+				log.debug("Submitting PB to PBScape for boss {}.", personalBest.boss.slug);
+			}
+		}
+
+		if (submitted == 0)
+		{
+			log.debug("No new PBScape submissions were queued; matching submissions were recently sent.");
+		}
 	}
 
 	private List<PersonalBestUpload> collectPersonalBests()
@@ -230,9 +211,14 @@ public class PBScapePlugin extends Plugin
 			}
 
 			long timeMillis = Math.round(personalBestSeconds * 1000);
-			String bossName = formatPersonalBestName(personalBestKey);
-			personalBests.add(new PersonalBestUpload(bossName, timeMillis));
-			log.debug("{} PB found for upload: {} seconds / {} ms", bossName, personalBestSeconds, timeMillis);
+			BossMapping.Boss boss = BossMapping.fromPersonalBestKey(personalBestKey);
+			if (boss == null)
+			{
+				log.debug("Skipping a PB that is not enabled for PBScape uploads.");
+				continue;
+			}
+			personalBests.add(new PersonalBestUpload(boss, timeMillis));
+			log.debug("PB found for upload for boss {}: {} ms.", boss.slug, timeMillis);
 		}
 
 		return personalBests;
@@ -264,69 +250,211 @@ public class PBScapePlugin extends Plugin
 		return null;
 	}
 
-	private String formatPersonalBestName(String personalBestKey)
-	{
-		String cleanName = personalBestKey.replaceAll("<[^>]+>", "").trim();
-		String[] words = cleanName.split("\\s+");
-		StringBuilder displayName = new StringBuilder();
-		for (String word : words)
-		{
-			if (word.isEmpty())
-			{
-				continue;
-			}
-
-			if (displayName.length() > 0)
-			{
-				displayName.append(' ');
-			}
-
-			displayName.append(Character.toUpperCase(word.charAt(0)));
-			if (word.length() > 1)
-			{
-				displayName.append(word.substring(1));
-			}
-		}
-
-		return displayName.length() == 0 ? personalBestKey : displayName.toString();
-	}
-
 	private String getPlayerName()
 	{
-		if (client.getLocalPlayer() == null)
+		if (client.getGameState() != GameState.LOGGED_IN || client.getLocalPlayer() == null)
 		{
 			return null;
 		}
 
-		return client.getLocalPlayer().getName();
+		String name = client.getLocalPlayer().getName();
+		if (name == null || name.trim().isEmpty())
+		{
+			return null;
+		}
+		return name.trim();
 	}
 
 	private void addGameMessage(String message)
 	{
-		client.addChatMessage(ChatMessageType.GAMEMESSAGE, "", message, null);
+		client.addChatMessage(ChatMessageType.GAMEMESSAGE, "", "PBScape: " + message, null);
 	}
 
-	private static class BulkPersonalBestUpload
+	private final class SubmissionResultHandler implements PBScapeSubmissionClient.ResultHandler
+	{
+		private final BossMapping.Boss boss;
+
+		private SubmissionResultHandler(BossMapping.Boss boss)
+		{
+			this.boss = boss;
+		}
+
+		@Override
+		public void onResponse(int statusCode, PBScapeSubmissionClient.ApiResponse response)
+		{
+			//log.debug("PBScape submission for boss {} completed with HTTP {}.", boss.slug, statusCode);
+			clientThread.invoke(() -> handleResponse(statusCode, response, boss));
+		}
+
+		@Override
+		public void onNetworkFailure()
+		{
+			log.debug("PBScape request for boss {} failed due to network error.", boss.slug);
+			clientThread.invoke(() -> addGameMessage("Could not connect to the server."));
+		}
+	}
+
+	private final class VerificationResultHandler implements PBScapeVerificationClient.ResultHandler
 	{
 		private final String playerName;
-		private final List<PersonalBestUpload> pbs;
 
-		private BulkPersonalBestUpload(String playerName, List<PersonalBestUpload> pbs)
+		private VerificationResultHandler(String playerName)
 		{
 			this.playerName = playerName;
-			this.pbs = pbs;
 		}
+
+		@Override
+		public void onResponse(int statusCode, PBScapeVerificationClient.VerificationResponse response)
+		{
+			String error = response == null ? null : response.error;
+			log.debug("PBScape verification completed with HTTP {} and result {}.", statusCode,
+				error == null ? "none" : error);
+			clientThread.invoke(() -> handleVerificationResponse(statusCode, response, playerName));
+		}
+
+		@Override
+		public void onNetworkFailure()
+		{
+			log.debug("PBScape account verification failed due to network error.");
+			clientThread.invoke(() -> addGameMessage("Account verification failed. Check your connection and try again."));
+		}
+	}
+
+	private void handleVerificationResponse(int statusCode,
+		PBScapeVerificationClient.VerificationResponse response, String playerName)
+	{
+		if (statusCode >= 200 && statusCode < 300
+			&& response != null
+			&& response.success
+			&& "ACCOUNT_VERIFIED".equals(response.result))
+		{
+			addGameMessage(playerName + " was successfully linked to your PBScape account.");
+			return;
+		}
+		addGameMessage(verificationResponseMessage(statusCode, response));
+	}
+
+	static String verificationResponseMessage(int statusCode,
+		PBScapeVerificationClient.VerificationResponse response)
+	{
+		if (statusCode == 429)
+		{
+			return "Too many verification attempts. Try again later.";
+		}
+		String error = response == null ? null : response.error;
+		if (error != null)
+		{
+			switch (error)
+			{
+				case "VERIFICATION_DATA_REQUIRED":
+					return "Enter a valid verification code and make sure you are logged in.";
+				case "INVALID_VERIFICATION_CODE":
+					return "The verification code is invalid.";
+				case "VERIFICATION_EXPIRED":
+					return "This verification code has expired. Generate a new code on the website.";
+				case "VERIFICATION_ALREADY_USED":
+					return "This verification code has already been used.";
+				case "RSN_VERIFICATION_MISMATCH":
+					return "You are logged in as a different RuneScape account than the one being verified.";
+				case "RSN_ALREADY_LINKED":
+					return "This RuneScape account is already linked to a PBScape account.";
+				case "GAME_ACCOUNT_LIMIT_REACHED":
+					return "The PBScape account has reached the maximum number of linked RuneScape accounts.";
+				case "INVALID_RSN":
+					return "RuneLite returned an invalid RuneScape account name.";
+				default:
+					break;
+			}
+		}
+		return "Account verification failed. Check your connection and try again.";
+	}
+
+	private void handleResponse(int statusCode, PBScapeSubmissionClient.ApiResponse response, BossMapping.Boss boss)
+	{
+		String message = responseMessage(statusCode, response, boss);
+		if (message != null)
+		{
+			addGameMessage(message);
+		}
+	}
+
+	static String responseMessage(int statusCode, PBScapeSubmissionClient.ApiResponse response, BossMapping.Boss boss)
+	{
+		if (statusCode >= 200 && statusCode < 300 && response != null && response.success)
+		{
+			if ("FIRST_PERSONAL_BEST".equals(response.result))
+			{
+				return "First " + boss.displayName + " PB uploaded: " + formatDuration(response.durationMs);
+			}
+			if ("NEW_PERSONAL_BEST".equals(response.result))
+			{
+				return "New " + boss.displayName + " PB uploaded: " + formatDuration(response.durationMs);
+			}
+			return null;
+		}
+
+		String bossPrefix = boss.displayName + ": ";
+		switch (statusCode)
+		{
+			case 401:
+				return bossPrefix + "Your API key is invalid or revoked. Create a new key on the PBScape website.";
+			case 403:
+				return bossPrefix + "This RuneScape account is not linked to your PBScape account.";
+			case 404:
+				return bossPrefix + "This boss is not supported.";
+			case 422:
+				return bossPrefix + "Uploads for this boss are currently disabled.";
+			case 429:
+				return bossPrefix + "Too many requests. The upload will be skipped for now.";
+			default:
+				if (statusCode >= 500)
+				{
+					return bossPrefix + "The server could not process this PB.";
+				}
+				return bossPrefix + "The PB could not be uploaded.";
+		}
+	}
+
+	static String formatDuration(long durationMs)
+	{
+		long hours = durationMs / 3_600_000;
+		long minutes = durationMs / 60_000 % 60;
+		long seconds = durationMs / 1_000 % 60;
+		long millis = durationMs % 1_000;
+		if (hours > 0)
+		{
+			return String.format("%d:%02d:%02d", hours, minutes, seconds) + formatMilliseconds(millis);
+		}
+		if (minutes > 0)
+		{
+			return String.format("%d:%02d", minutes, seconds) + formatMilliseconds(millis);
+		}
+		if (seconds > 0)
+		{
+			return seconds + formatMilliseconds(millis);
+		}
+		return durationMs + " ms";
+	}
+
+	private static String formatMilliseconds(long millis)
+	{
+		if (millis == 0)
+		{
+			return "";
+		}
+		String fraction = String.format("%03d", millis).replaceFirst("0+$", "");
+		return "." + fraction;
 	}
 
 	private static class PersonalBestUpload
 	{
-		private final String boss;
-		private final long timeMillis;
+		private final BossMapping.Boss boss;
+		private final long durationMs;
 
-		private PersonalBestUpload(String boss, long timeMillis)
+		private PersonalBestUpload(BossMapping.Boss boss, long durationMs)
 		{
 			this.boss = boss;
-			this.timeMillis = timeMillis;
+			this.durationMs = durationMs;
 		}
 	}
 }
